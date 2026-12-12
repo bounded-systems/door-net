@@ -53,4 +53,4 @@ jobs:
       issues: read
       pull-requests: read
     # SHA-pinned, per org policy — never a branch.
-    uses: bounded-systems/.github/.github/workflows/_pr-claim.yml@b3ad3fa33253ac7bce0d34ba11a0841accfc143e
+    uses: bounded-systems/.github/.github/workflows/_pr-claim.yml@76dc849bcf193985edafb7efabe3e91a21c2601d
