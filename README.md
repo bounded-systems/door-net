@@ -29,4 +29,5 @@ and a generated mirror, kept honest by the `*-mirror` checks (`nix flake check`)
 | `guest-room/` | [`guest-room`](https://github.com/bounded-systems/guest-room) `@89e7b09` | `nix flake update guest-room` + `nix run .#sync-guest-room` |
 
 _Extracted from claude-box `netd/` — decomposition epic `prx-ii01`, card 2. (`peercred` is a
-launcherd helper, not part of netd — it stays with the claude-room core.)_
+launcherd helper, not part of netd — it is its own repository,
+[`door-peercred`](https://github.com/bounded-systems/door-peercred).)_
