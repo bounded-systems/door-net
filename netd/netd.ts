@@ -173,6 +173,56 @@ function allowed(host: string): boolean {
   return true;
 }
 
+// ── Tunnel relay ─────────────────────────────────────────────────────────────
+// Bun's socket.write() takes only what fits in the send buffer and returns that
+// count. The rest is kept here until the socket's `drain` event, and the sending
+// side is paused meanwhile, so a slow reader costs neither data nor memory.
+
+type Reader = Pick<Socket<unknown>, "write" | "end">;
+type Sender = Pick<Socket<unknown>, "pause" | "resume">;
+
+const unsent = new WeakMap<Reader, { bytes: Buffer; from: Sender; ending: boolean }>();
+
+/** Pass `chunk` on to `to`; pauses `from` while `to` has not taken all of it. */
+export function relay(from: Sender, to: Reader, chunk: Uint8Array): void {
+  const waiting = unsent.get(to);
+  if (waiting) {
+    waiting.bytes = Buffer.concat([waiting.bytes, chunk]);
+    return;
+  }
+  const sent = to.write(chunk);
+  if (sent < 0 || sent >= chunk.length) return; // negative: `to` is closed
+  unsent.set(to, { bytes: Buffer.from(chunk.subarray(sent)), from, ending: false });
+  from.pause();
+}
+
+/** Call from `to`'s drain handler: send what is waiting, then resume the sender. */
+export function flush(to: Reader): void {
+  const waiting = unsent.get(to);
+  if (!waiting) return;
+  const sent = to.write(waiting.bytes);
+  if (sent >= 0 && sent < waiting.bytes.length) {
+    waiting.bytes = waiting.bytes.subarray(sent);
+    return;
+  }
+  unsent.delete(to);
+  if (waiting.ending) to.end();
+  else waiting.from.resume();
+}
+
+/** One side of a tunnel has closed: drop what was waiting for it, and end the
+ *  other side once that has taken everything already received. */
+export function closeOther(closed: Reader, other: Reader): void {
+  const lost = unsent.get(closed);
+  if (lost) {
+    unsent.delete(closed);
+    if (!lost.ending) lost.from.resume(); // a paused socket never sees its peer close
+  }
+  const waiting = unsent.get(other);
+  if (waiting) waiting.ending = true;
+  else other.end();
+}
+
 /** Parse the CONNECT request head and, if allowed, open the upstream tunnel. */
 async function onHead(client: Socket<Cx>, headEnd: number): Promise<void> {
   const text = Buffer.from(client.data.head).toString("latin1");
@@ -218,17 +268,20 @@ async function onHead(client: Socket<Cx>, headEnd: number): Promise<void> {
         client.data.tunnel = true;
         log("ALLOW", `${host}:${port}`);
         client.write("HTTP/1.1 200 Connection established\r\n\r\n");
-        if (leftover.length) up.write(leftover); // flush any early client bytes
+        if (leftover.length) relay(client, up, leftover); // any early client bytes
       },
-      data(_up, chunk) {
-        client.write(chunk);
+      data(up, chunk) {
+        relay(up, client, chunk);
       },
-      close() {
-        client.end();
+      drain(up) {
+        flush(up);
       },
-      error(_up, e) {
+      close(up) {
+        closeOther(up, client);
+      },
+      error(up, e) {
         log("ERR", `upstream ${host}:${port} ${e}`);
-        client.end();
+        closeOther(up, client);
       },
     },
   }).catch((e) => {
@@ -246,7 +299,7 @@ export const handlers = {
   },
   data(client: Socket<Cx>, chunk: Uint8Array) {
     if (client.data.tunnel) {
-      client.data.up?.write(chunk); // raw passthrough once tunnelled
+      if (client.data.up) relay(client, client.data.up, chunk); // raw passthrough once tunnelled
       return;
     }
     const merged = new Uint8Array(client.data.head.length + chunk.length);
@@ -257,12 +310,15 @@ export const handlers = {
     if (end !== -1) onHead(client, end);
     else if (merged.length > 16384) client.end(); // oversized head → drop
   },
+  drain(client: Socket<Cx>) {
+    flush(client);
+  },
   close(client: Socket<Cx>) {
-    client.data?.up?.end();
+    if (client.data?.up) closeOther(client, client.data.up);
   },
   error(client: Socket<Cx>, e: Error) {
     log("ERR", `client ${e}`);
-    client.data?.up?.end();
+    if (client.data?.up) closeOther(client, client.data.up);
   },
 };
 
